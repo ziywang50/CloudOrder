@@ -1,5 +1,6 @@
 package com.highvia.seckillservice.service;
 
+import com.highvia.seckillservice.service.SeckillStockShards.ShardAllocation;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.Cursor;
@@ -37,40 +38,49 @@ import java.util.*;
 @Slf4j
 public class ReservationCleanupService {
     private final RedisTemplate<String, String> redisTemplate;
+    private final SeckillStockShards stockShards;
 
     /**
      * Lua script for atomic stock restoration.
      * <p>
-     * This script ensures consistency when restoring stock for expired reservations:
-     * 1. Retrieves the reserved quantity from deduction history
-     * 2. Atomically increments the stock
-     * 3. Removes the deduction history entry
+     * Returns each unit of an expired reservation to the shard it was taken from:
+     * 1. Skips if the reservation or the user's deduction history entry is already gone
+     * 2. Increments each shard by the quantity the reservation drew from it
+     * 3. Removes the deduction history entry and the reservation
      * <p>
-     * Using Lua guarantees these operations execute atomically, preventing
-     * race conditions with concurrent seckill requests.
+     * Using Lua guarantees these operations execute atomically, so a reservation
+     * can be restored at most once even if several cleanup runs see it.
      * <p>
-     * [1]: Stock key (seckill:stock:{productId})
-     * KEYS[2]: Deduction history key (product:deduction:{productId})
+     * KEYS[1]: Deduction history key (product:deduction:{productId})
+     * KEYS[2]: Reservation key (seckill:reservation:{uuid})
+     * KEYS[3..]: Shard keys the reservation drew from (seckill:stock:{productId}:{shard})
      * ARGV[1]: User ID (field in deduction history hash)
+     * ARGV[2..]: Quantity to return to each shard, aligned with KEYS[3..]
      * <p>
-     * Returns: [status, newStock]
-     * status 1: Restoration successful, newStock contains updated inventory
-     * KEYS     *   status -1: No deduction history found (already cleaned or never existed)
+     * Returns: [status, restoredQuantity]
+     * status 1: Restoration successful
+     * status -1: Reservation or deduction history not found (already cleaned or never existed)
      */
     private static final String RESTORE_STOCK_LUA_SCRIPT =
     """
-        local stockKey = KEYS[1]
-        local product_deduction_history = KEYS[2]
-        local reservationKey = KEYS[3]
-        local product_deduction_history_field = ARGV[1]
-        local quantity = redis.call('HGET', product_deduction_history, product_deduction_history_field)
-        if not quantity then
+        local deductionHistoryKey = KEYS[1]
+        local reservationKey = KEYS[2]
+        local userId = ARGV[1]
+        if redis.call('EXISTS', reservationKey) == 0 then
             return {-1, 0}
         end
-        local newStock = redis.call('INCRBY', stockKey, tonumber(quantity))
-        redis.call('HDEL', product_deduction_history, product_deduction_history_field)
+        if not redis.call('HGET', deductionHistoryKey, userId) then
+            return {-1, 0}
+        end
+        local restored = 0
+        for i = 3, #KEYS do
+            local quantity = tonumber(ARGV[i - 1])
+            redis.call('INCRBY', KEYS[i], quantity)
+            restored = restored + quantity
+        end
+        redis.call('HDEL', deductionHistoryKey, userId)
         redis.call('DEL', reservationKey)
-        return {1, newStock}
+        return {1, restored}
     """;
 
     private static final DefaultRedisScript<List> RESTORE_SCRIPT = new DefaultRedisScript<>(RESTORE_STOCK_LUA_SCRIPT, List.class);
@@ -80,19 +90,15 @@ public class ReservationCleanupService {
      * <p>
      * Execution Details:
      * - Frequency: Every 60 seconds (configurable via fixedRate)
-     * - Scan Pattern: All keys matching "seckill:pending:*"
+     * - Scan Pattern: All keys matching "seckill:reservation:*"
      * - Thread Safety: Lua scripts ensure atomic operations
      * <p>
-     * Pending Entry Format: "{reservationId}:{expiresAt}:{quantity}"
-     * Pending Key Format: "seckill:pending:{productId}:{userId}"
-     * <p>
      * Cleanup Logic:
-     * 1. For each pending entry, check if reservation still exists
-     * 2. If reservation expired or missing:
-     * a. Restore stock to inventory (atomic Lua operation)
-     * b. Remove deduction history entry
-     * c. Remove pending list entry
-     * 3. Log summary of restored items
+     * 1. For each reservation whose expiresAt has passed
+     * 2. Read which shards it drew from (the reservation's alloc field;
+     *    reservations created before sharding go back to shard 0)
+     * 3. Atomically return the stock to those shards and remove the reservation
+     *    and the user's deduction history entry
      */
     @Scheduled(fixedRate = 60000)
     public void cleanupExpiredReservations() {
@@ -113,16 +119,26 @@ public class ReservationCleanupService {
                     if (now <= expiresAt) continue;
                     String productId = reservationData.get("productId").toString();
                     String userId = reservationData.get("userId").toString();
-                    String storageKey = "seckill:stock:" + productId;
-                    String deductionKey = "product:deduction:" + productId;
+                    int quantity = Integer.parseInt(reservationData.get("quantity").toString());
+                    Object allocation = reservationData.get(SeckillStockShards.ALLOCATION_FIELD);
+                    List<ShardAllocation> shards = SeckillStockShards.parseAllocation(
+                            allocation == null ? null : allocation.toString(), quantity);
 
-                    List<Long> result = redisTemplate.execute(RESTORE_SCRIPT,
-                            Arrays.asList(storageKey, deductionKey, reservationKey),
-                            userId);
+                    List<String> keys = new ArrayList<>(shards.size() + 2);
+                    keys.add("product:deduction:" + productId);
+                    keys.add(reservationKey);
+                    List<String> args = new ArrayList<>(shards.size() + 1);
+                    args.add(userId);
+                    for (ShardAllocation shard : shards) {
+                        keys.add(stockShards.shardKey(productId, shard.shard()));
+                        args.add(String.valueOf(shard.quantity()));
+                    }
+
+                    List<Long> result = redisTemplate.execute(RESTORE_SCRIPT, keys, args.toArray());
 
                     if (result != null && result.get(0) == 1) {
-                        Long newStock = result.get(1);
-                        log.info("Cleaned expired reservation: product={}, user={}, newStock={}", productId, userId, newStock);
+                        log.info("Cleaned expired reservation: product={}, user={}, restored={}, shards={}",
+                                productId, userId, result.get(1), allocation);
                     }
 
                 } catch (Exception e) {
@@ -134,4 +150,3 @@ public class ReservationCleanupService {
         }
     }
 }
-

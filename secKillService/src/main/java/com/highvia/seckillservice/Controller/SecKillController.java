@@ -1,6 +1,7 @@
 package com.highvia.seckillservice.Controller;
 import com.highvia.common.events.SeckillConfirmedEvent;
 import com.highvia.seckillservice.dto.*;
+import com.highvia.seckillservice.service.SeckillStockShards;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
@@ -12,9 +13,6 @@ import java.util.*;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import org.springframework.data.redis.core.Cursor;
-import org.springframework.data.redis.core.RedisCallback;
-import org.springframework.data.redis.core.ScanOptions;
 
 //Java storage redis set. Ignore storeId for now for simplified design
 /* seckill:storage:{productId} = {"5"}
@@ -67,6 +65,7 @@ public class SecKillController {
     private final RedisTemplate<String, String> redisTemplate;
     private final KafkaTemplate<String, Object> kafkaTemplate;
     private final RestTemplate restTemplate;
+    private final SeckillStockShards stockShards;
 
     @Value("${services.product.url}")
     private String productServiceUrl;
@@ -85,19 +84,20 @@ public class SecKillController {
     /**
      * Lua script for atomic flash sale stock deduction.
      *
-     * All operations execute atomically in a single Redis round-trip:
-     * 1. Validate activity exists and is within time window
+     * Stock is split across N shard counters (see {@link SeckillStockShards}). All operations
+     * execute atomically in a single Redis round-trip:
+     * 1. Validate activity exists, is within time window, and was set up with N shards
      * 2. Check user purchase idempotency
-     * 3. Verify stock availability
-     * 4. Deduct stock
+     * 3. Verify the product's total stock (sum of all shards) covers the quantity
+     * 4. Deduct starting at the user's shard, falling back to the next shards when one runs dry
      * 5. Record deduction history (with 24h TTL)
-     * 6. Create reservation (cleaned up by scheduled task)
+     * 6. Create reservation, including which shards it drew from (cleaned up by scheduled task)
      *
      * KEYS:
-     *   [1] seckill:stock:{productId}       - stock counter (String)
-     *   [2] product:deduction:{productId}    - purchase history (Hash)
-     *   [3] seckill:activity:{productId}    - activity config (Hash)
-     *   [4] seckill:reservation:{uuid}      - reservation data (Hash)
+     *   [1]    product:deduction:{productId}        - purchase history (Hash)
+     *   [2]    seckill:activity:{productId}         - activity config incl. shardCount (Hash)
+     *   [3]    seckill:reservation:{uuid}           - reservation data (Hash)
+     *   [4..]  seckill:stock:{productId}:{0..N-1}   - stock shards (String), in shard order
      *
      * ARGV:
      *   [1] quantity                        - items to purchase
@@ -105,44 +105,69 @@ public class SecKillController {
      *   [3] now                             - current unix timestamp (seconds)
      *   [4] reservationTTL                  - reservation TTL (seconds, stored in reservation for scheduler use)
      *   [5] productId                       - product identifier
+     *   [6] startShard                      - shard the user hashes to (0-based)
+     *
+     * The reservation's 'alloc' field ({@link SeckillStockShards#ALLOCATION_FIELD}) records the
+     * shards drawn from as "shard:quantity" pairs, e.g. "2:1,3:1", so cleanup can return them.
      *
      * Return codes:
      *   1: Success - stock deducted, reservation created
      *   0: Insufficient stock
-     *  -1: Product not found (activity or stock missing)
+     *  -1: Product not found (activity missing or set up before sharding)
      *  -2: User already purchased (idempotent rejection)
      *  -3: Seckill not started
      *  -4: Seckill ended
+     *  -5: Sale was set up with a different shard count than this service is configured with
      */
     private static final String SEC_KILL_LUA_SCRIPT = """
-        local storageKey = KEYS[1]
-        local deductionHistoryKey = KEYS[2]
-        local activityKey = KEYS[3]
-        local reservationKey = KEYS[4]
+        local deductionHistoryKey = KEYS[1]
+        local activityKey = KEYS[2]
+        local reservationKey = KEYS[3]
+        local shardCount = #KEYS - 3
         local quantity = tonumber(ARGV[1])
         local userId = ARGV[2]
         local now = tonumber(ARGV[3])
         local reservationTTL = tonumber(ARGV[4])
         local productId = ARGV[5]
-        
-        local startTime = redis.call('HGET', activityKey, 'startTime')
-        if not startTime then return -1 end
-        local endTime = redis.call('HGET', activityKey, 'endTime')
-        if not endTime then return -1 end
-        local expiresAt = now + reservationTTL
+        local startShard = tonumber(ARGV[6])
+
+        local activity = redis.call('HMGET', activityKey, 'startTime', 'endTime', 'shardCount')
+        local startTime, endTime, configuredShards = activity[1], activity[2], activity[3]
+        if not startTime or not endTime or not configuredShards then return -1 end
+        if tonumber(configuredShards) ~= shardCount then return -5 end
         if now < tonumber(startTime) then return -3 end
         if now > tonumber(endTime) then return -4 end
-        
+
         if redis.call('HEXISTS', deductionHistoryKey, userId) == 1 then return -2 end
-        
-        local stockQuantity = redis.call('GET', storageKey)
-        if not stockQuantity then return -1 end
-        if quantity > tonumber(stockQuantity) then return 0 end
-        
-        redis.call('DECRBY', storageKey, quantity)
+
+        local stocks = redis.call('MGET', unpack(KEYS, 4, #KEYS))
+        local total = 0
+        for i = 1, shardCount do
+            stocks[i] = tonumber(stocks[i]) or 0
+            total = total + stocks[i]
+        end
+        if quantity > total then return 0 end
+
+        -- Start at the user's shard and walk forward, taking what each shard has,
+        -- so a request only fails when the product as a whole is short.
+        local remaining = quantity
+        local allocation = {}
+        for step = 0, shardCount - 1 do
+            if remaining == 0 then break end
+            local shard = (startShard + step) % shardCount
+            local available = stocks[shard + 1]
+            if available > 0 then
+                local take = math.min(available, remaining)
+                redis.call('DECRBY', KEYS[shard + 4], take)
+                remaining = remaining - take
+                table.insert(allocation, shard .. ':' .. take)
+            end
+        end
+
         redis.call('HSET', deductionHistoryKey, userId, quantity)
         redis.call('EXPIRE', deductionHistoryKey, 86400)
-        redis.call('HMSET', reservationKey, 'userId', userId, 'productId', productId, 'quantity', quantity, 'expiresAt', expiresAt)
+        redis.call('HSET', reservationKey, 'userId', userId, 'productId', productId, 'quantity', quantity,
+            'expiresAt', now + reservationTTL, 'alloc', table.concat(allocation, ','))
         return 1
     """;
 
@@ -190,44 +215,20 @@ public class SecKillController {
      *         - success: Operation status
      *         - products: List of flash sale products with:
      *           - productId: Product identifier
-     *           - stock: Current available stock
+     *           - stock: Current available stock, summed across the product's shards
      *           - startTime: Activity start (Unix timestamp)
      *           - endTime: Activity end (Unix timestamp)
      */
     @GetMapping("/products")
     public ResponseEntity<?> getSeckillProducts() {
-        List<String> productIds = new ArrayList<>();
-        ScanOptions scanOptions = ScanOptions.scanOptions().match("seckill:stock:*").count(100).build();
-        try (Cursor<String> cursor = redisTemplate.scan(scanOptions)) {
-            while (cursor.hasNext()) {
-                String stockKey = cursor.next();
-                productIds.add(stockKey.replace("seckill:stock:", ""));
-            }
-        }
-        if (productIds.isEmpty()) {
-            return ResponseEntity.ok(Map.of("success", true, "products", List.of()));
-        }
         try {
-            List<Object> results = redisTemplate.executePipelined((RedisCallback<Object>) connection -> {
-                for (String pid : productIds) {
-                    connection.stringCommands().get(("seckill:stock:" + pid).getBytes());
-                    connection.hashCommands().hGetAll(("seckill:activity:" + pid).getBytes());
-                }
-                return null;
-            });
             List<Map<String, Object>> products = new ArrayList<>();
-            for (int i = 0; i < productIds.size(); i++) {
-                String stock = (String) results.get(i * 2);
-                if (stock == null) continue;
-
-                @SuppressWarnings("unchecked")
-                Map<Object, Object> activity = (Map<Object, Object>) results.get(i * 2 + 1);
-
+            for (SeckillStockShards.ProductSnapshot product : stockShards.listProducts()) {
                 products.add(Map.of(
-                        "productId", productIds.get(i),
-                        "stock", stock,
-                        "startTime", activity.getOrDefault("startTime", ""),
-                        "endTime", activity.getOrDefault("endTime", "")
+                        "productId", product.productId(),
+                        "stock", String.valueOf(product.stock()),
+                        "startTime", product.startTime(),
+                        "endTime", product.endTime()
                 ));
             }
             return ResponseEntity.ok(Map.of("success", true, "products", products));
@@ -260,20 +261,31 @@ public class SecKillController {
  */
     @PostMapping("/seckill")
     public ResponseEntity<SeckillResponse> secKill(@RequestBody SeckillRequest request, @RequestHeader("X-User-Id") String userId){
-        String stockKey = "seckill:stock:" + request.productId();
+        // A zero or negative quantity would turn the DECRBY into a stock increase.
+        if (request.quantity() == null || request.quantity() <= 0) {
+            return ResponseEntity.badRequest().body(
+                    new SeckillResponse(false, "Quantity must be a positive number", null, null));
+        }
         String deductionKey = "product:deduction:" + request.productId();
-        String activityKey = "seckill:activity:" + request.productId();
+        String activityKey = stockShards.activityKey(request.productId());
         UUID reservationId = UUID.randomUUID();
         String reservationKey = "seckill:reservation:" + reservationId;
         long expiresAt = System.currentTimeMillis() / 1000 + RESERVATION_TIMEOUT_MINUTES * 60;
 
+        List<String> keys = new ArrayList<>(3 + stockShards.shardCount());
+        keys.add(deductionKey);
+        keys.add(activityKey);
+        keys.add(reservationKey);
+        keys.addAll(stockShards.shardKeys(request.productId()));
+
         Long result = redisTemplate.execute(SECKILL_SCRIPT,
-                Arrays.asList(stockKey, deductionKey, activityKey, reservationKey),
+                keys,
                 String.valueOf(request.quantity()),
                 userId,
                 String.valueOf(System.currentTimeMillis() / 1000),
                 String.valueOf(RESERVATION_TIMEOUT_MINUTES * 60),
-                request.productId()
+                request.productId(),
+                String.valueOf(stockShards.startShardFor(userId))
         );
 
         if (result == null) {
@@ -307,6 +319,12 @@ public class SecKillController {
                     new SeckillResponse(false, "Seckill not started", null, null));
             case -4 -> ResponseEntity.ok(
                     new SeckillResponse(false, "Seckill finished", null, null));
+            case -5 -> {
+                log.error("Shard count mismatch for product {}: service is configured with {} shards. "
+                        + "Re-run setProduct for this sale.", request.productId(), stockShards.shardCount());
+                yield ResponseEntity.status(503).body(
+                        new SeckillResponse(false, "Seckill temporarily unavailable", null, null));
+            }
             default -> ResponseEntity.status(500).body(
                     new SeckillResponse(false, "Unknown error", null, null));
         };

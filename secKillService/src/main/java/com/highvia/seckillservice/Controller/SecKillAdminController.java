@@ -2,11 +2,10 @@ package com.highvia.seckillservice.Controller;
 
 import com.highvia.seckillservice.dto.ProductDTO;
 import com.highvia.seckillservice.dto.SetSeckillRequest;
+import com.highvia.seckillservice.service.SeckillStockShards;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.data.redis.core.RedisTemplate;
-import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.http.ResponseEntity;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -15,8 +14,6 @@ import org.springframework.web.client.RestTemplate;
 
 import java.time.Instant;
 import java.util.*;
-import org.springframework.data.redis.core.Cursor;
-import org.springframework.data.redis.core.ScanOptions;
 
 /**
  * Admin Controller for Flash Sale (Seckill) Management
@@ -32,8 +29,7 @@ import org.springframework.data.redis.core.ScanOptions;
 @RequiredArgsConstructor
 @Slf4j
 public class SecKillAdminController {
-    //redis
-    private final RedisTemplate<String, String> redisTemplate;
+    private final SeckillStockShards stockShards;
     private final RestTemplate restTemplate;
 
     @Value("${services.product.url}")
@@ -92,7 +88,7 @@ public class SecKillAdminController {
      *
      * This endpoint sets up a product for flash sale by:
      * 1. Validating the product exists in ProductService
-     * 2. Setting the flash sale inventory in Redis
+     * 2. Splitting the flash sale inventory across the configured number of Redis shards
      * 3. Configuring the activity time window
      *
      * The flash sale inventory is separate from regular product inventory,
@@ -121,13 +117,12 @@ public class SecKillAdminController {
             ));
         }
         Integer stock = request.stock();
-        String stockKey = "seckill:stock:" + productId;
-        String activityKey = "seckill:activity:" + productId;
-        String SET_PRODUCT_LUA = """
-                redis.call('SET', KEYS[1], ARGV[1])
-                redis.call("HMSET", KEYS[2], 'startTime', ARGV[2], 'endTime', ARGV[3])
-                return 1
-                """;
+        if (stock == null || stock < 0) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "success", false,
+                    "message", "Stock must be zero or a positive number"
+            ));
+        }
         long startTime, endTime;
         try {
             startTime = parseTime(request.startTime());
@@ -139,59 +134,32 @@ public class SecKillAdminController {
                     "message", "Invalid time format: " + e.getMessage() + ". Use seconds (10 digits) or ISO 8601"
             ));
         }
-        redisTemplate.execute(
-                new DefaultRedisScript<>(SET_PRODUCT_LUA, Long.class),
-                Arrays.asList(stockKey, activityKey),
-                String.valueOf(request.stock()),
-                String.valueOf(startTime),
-                String.valueOf(endTime)
-        );
+        stockShards.initialize(productId, stock, startTime, endTime);
 
         return ResponseEntity.ok(Map.of(
                 "success", true,
                 "productId", productId,
                 "stock", stock,
+                "shards", stockShards.shardCount(),
                 "message", "Seckill product created successfully"
         ));
     }
 
-    private static final String SYNC_STOCK_LUA = """
-        local stockKey = KEYS[1]
-        local dbStock = tonumber(ARGV[1])
-        local current = redis.call('GET', stockKey)
-        if not current then return -1 end
-        local currentStock = tonumber(current)
-        if dbStock < currentStock then
-            local delta = currentStock - dbStock
-            redis.call('DECRBY', stockKey, delta)
-            return 1
-        end
-        return 0
-    """;
-
-    private static final DefaultRedisScript<Long> SYNC_SCRIPT = new DefaultRedisScript<>(SYNC_STOCK_LUA, Long.class);
-
+    /**
+     * Safety-net reconciliation: lowers each flash sale's Redis stock (summed across shards)
+     * to the database level if the database has less. Event-driven sync handles real-time updates.
+     */
     @Scheduled(fixedRate = RECONCILIATION_INTERVAL_MS)
     public void syncStockFromDB() {
-        ScanOptions scanOptions = ScanOptions.scanOptions().match("seckill:stock:*").count(100).build();
-        try (Cursor<String> cursor = redisTemplate.scan(scanOptions)) {
-            while (cursor.hasNext()) {
-                String stockKey = cursor.next();
-                String productId = stockKey.replace("seckill:stock:", "");
-                String url = productServiceUrl + "/api/products/" + productId + "/stock";
-                try {
-                    Integer stock = restTemplate.getForObject(url, Integer.class);
-                    if (stock != null) {
-                        Long result = redisTemplate.execute(SYNC_SCRIPT,
-                                List.of(stockKey),
-                                String.valueOf(stock));
-                        if (result != null && result == 1) {
-                            log.info("Reconciled stock for product {}: adjusted to {}", productId, stock);
-                        }
-                    }
-                } catch (Exception e) {
-                    log.error("Failed to sync stock for product {}", productId, e);
+        for (String productId : stockShards.scanProductIds()) {
+            String url = productServiceUrl + "/api/products/" + productId + "/stock";
+            try {
+                Integer stock = restTemplate.getForObject(url, Integer.class);
+                if (stock != null && stockShards.syncDown(productId, stock) == 1) {
+                    log.info("Reconciled stock for product {}: adjusted to {}", productId, stock);
                 }
+            } catch (Exception e) {
+                log.error("Failed to sync stock for product {}", productId, e);
             }
         }
     }
