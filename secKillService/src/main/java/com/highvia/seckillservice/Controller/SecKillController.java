@@ -260,6 +260,10 @@ public class SecKillController {
  */
     @PostMapping("/seckill")
     public ResponseEntity<SeckillResponse> secKill(@RequestBody SeckillRequest request, @RequestHeader("X-User-Id") String userId){
+        if (request.quantity() == null || request.quantity() < 1) {
+            return ResponseEntity.badRequest().body(
+                    new SeckillResponse(false, "Quantity must be positive", null, null));
+        }
         String stockKey = "seckill:stock:" + request.productId();
         String deductionKey = "product:deduction:" + request.productId();
         String activityKey = "seckill:activity:" + request.productId();
