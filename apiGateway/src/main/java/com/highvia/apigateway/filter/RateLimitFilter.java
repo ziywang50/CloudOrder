@@ -34,10 +34,6 @@ public class RateLimitFilter implements GlobalFilter, Ordered {
             log.debug("Skipping rate limit for auth path: {}", path);
             return chain.filter(exchange);
         }
-        if (path.startsWith("/api/seckill/")) {
-            log.debug("Skipping rate limit for seckill path: {}", path);
-            return chain.filter(exchange);
-        }
         if (path.startsWith("/api/debug/")) {                            
             log.debug("Skipping rate limit for debug path: {}", path);
             return chain.filter(exchange);
@@ -48,16 +44,22 @@ public class RateLimitFilter implements GlobalFilter, Ordered {
             exchange.getResponse().setStatusCode(HttpStatus.INTERNAL_SERVER_ERROR);
             return exchange.getResponse().setComplete();
         }
-        String key = "rate_limit:user:" + userId;
+        // Buying has its own tighter limit; all other requests share the general one
+        boolean seckill = path.equals("/api/seckill/seckill");
+        String key = (seckill ? "rate_limit:seckill:" : "rate_limit:user:") + userId;
+        int maxRequests = seckill ? rateLimitConfig.getSeckillMaxRequests() : rateLimitConfig.getMaxRequests();
+        int windowSeconds = seckill ? rateLimitConfig.getSeckillWindowSeconds() : rateLimitConfig.getWindowSeconds();
 
-        boolean allowed = rateLimitService.isAllowed(key, rateLimitConfig.getMaxRequests(), rateLimitConfig.getWindowSeconds());
-        if (!allowed) {
-            log.warn("Rate limit exceeded for user: {}", userId);
-            exchange.getResponse().setStatusCode(HttpStatus.TOO_MANY_REQUESTS);
-            return exchange.getResponse().setComplete();
-        }
-        log.debug("Rate Limit check passed for user: {}", userId);
-        return chain.filter(exchange);
+        return rateLimitService.isAllowed(key, maxRequests, windowSeconds)
+                .flatMap(allowed -> {
+                    if (!allowed) {
+                        log.warn("Rate limit exceeded for user: {}", userId);
+                        exchange.getResponse().setStatusCode(HttpStatus.TOO_MANY_REQUESTS);
+                        return exchange.getResponse().setComplete();
+                    }
+                    log.debug("Rate Limit check passed for user: {}", userId);
+                    return chain.filter(exchange);
+                });
     }
 
     @Override

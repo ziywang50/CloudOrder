@@ -60,6 +60,8 @@ spring:
 rate-limit:
   max-requests: 1000
   window-seconds: 60
+  seckill-max-requests: 5
+  seckill-window-seconds: 1
 
 management:
   tracing:
