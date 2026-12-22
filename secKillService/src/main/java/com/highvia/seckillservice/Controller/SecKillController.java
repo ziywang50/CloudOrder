@@ -305,7 +305,7 @@ public class SecKillController {
             case -2 -> {
                 log.info("One user can only reserve one product at a time in one day. Already purchased: product={}, user={}", request.productId(), userId);
                 yield ResponseEntity.ok(
-                        new SeckillResponse(false, "Already purchased. ", null, null));
+                        new SeckillResponse(false, "You already have a pending reservation. Please confirm it.", null, null));
             }
             case -3 -> ResponseEntity.ok(
                     new SeckillResponse(false, "Seckill not started", null, null));
