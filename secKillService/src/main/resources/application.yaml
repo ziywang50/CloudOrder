@@ -52,6 +52,13 @@ services:
   product:
     url: ${PRODUCT_SERVICE_URL:http://localhost:8089}
 
+seckill:
+  stock:
+    # Each flash-sale product's stock is split across this many Redis counters (1-64).
+    # A live sale keeps the count it was created with; after changing this, re-run
+    # setProduct for live sales or their purchases are rejected.
+    shard-count: ${SECKILL_STOCK_SHARD_COUNT:8}
+
 ---
 spring:
   config:
