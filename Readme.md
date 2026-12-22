@@ -8,14 +8,17 @@ A production-ready microservices e-commerce platform demonstrating CQRS, Saga or
 
 | Service | Port | Description |
 |---------|------|-------------|
-| API Gateway | 8080 | Request routing, rate limiting |
+| API Gateway | 8085 | Request routing, rate limiting |
 | Order Command | 8090 | Write operations, Saga orchestration |
 | Order Query | 8091 | CQRS read model, Redis caching |
 | Product Service | 8089 | DynamoDB + Elasticsearch |
 | Customer Service | 8088 | Authentication, JWT |
 | Cart Service | 8083 | Redis-based shopping cart |
-| Seckill Service | 8092 | Flash sale with Redis Lua scripts |
+| Seckill Service | 8084 | Flash sale with Redis Lua scripts |
 | Discovery Service | 8761 | Eureka service registry |
+
+> Eureka is for local development only. In the `prod` profile it is disabled and not deployed;
+> services find each other through AWS private DNS. Production runs 7 services.
 
 ### Technology Stack
 
@@ -29,7 +32,7 @@ A production-ready microservices e-commerce platform demonstrating CQRS, Saga or
 ```
                     ┌─────────────────┐
                     │   API Gateway   │
-                    │    (Port 8080)  │
+                    │    (Port 8085)  │
                     └────────┬────────┘
                              │
         ┌────────────────────┼────────────────────┐
@@ -37,7 +40,7 @@ A production-ready microservices e-commerce platform demonstrating CQRS, Saga or
         ▼                    ▼                    ▼
 ┌───────────────┐   ┌───────────────┐   ┌───────────────┐
 │ Order Command │   │ Product       │   │ Seckill       │
-│ (8090)        │   │ (8089)        │   │ (8092)        │
+│ (8090)        │   │ (8089)        │   │ (8084)        │
 └───────┬───────┘   └───────────────┘   └───────────────┘
         │                                        │
         │ Kafka Events                           │ Redis Lua
@@ -98,7 +101,7 @@ Product Service: Deduct Stock
 ### Local Development
 ```bash
 # Start infrastructure
-docker-compose up -d
+docker-compose -f Docker-Compose.yaml up -d
 
 # Start services
 ./gradlew bootRun  # Run in each service directory
@@ -118,18 +121,18 @@ POST /api/seckill/{id}      # Flash sale purchase
 ## Project Structure
 ```
 CloudShopping/
-├── api-gateway/            # Request routing
+├── apiGateway/             # Request routing
 ├── common/                 # Shared events & DTOs
 ├── customerService/        # User management
-├── orderService/           # Order write (Saga)
-├── orderQueryService/      # Order read (CQRS)
+├── orderCommandService/    # Order write (Saga)
+├── OrderQueryService/      # Order read (CQRS)
 ├── productService/         # Product catalog
 ├── cartService/            # Shopping cart
-├── seckillService/         # Flash sale
-├── discoveryService/       # Eureka server
+├── secKillService/         # Flash sale
+├── eurekaServer/           # Eureka server
 ├── locust_tests/           # Load testing scripts
 ├── terraform/              # AWS infrastructure
-└── docker-compose.yml
+└── Docker-Compose.yaml
 ```
 
 ## Deployment

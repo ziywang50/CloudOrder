@@ -2,10 +2,14 @@ package com.highvia.apigateway.service;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.data.redis.core.RedisTemplate;
+import org.springframework.data.redis.core.ReactiveStringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
+import reactor.core.publisher.Mono;
 
+import java.time.Duration;
+
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
@@ -13,7 +17,7 @@ import java.util.List;
 @RequiredArgsConstructor
 @Slf4j
 public class RateLimitService {
-    private final RedisTemplate<String, String> redisTemplate;
+    private final ReactiveStringRedisTemplate redisTemplate;
     private static final String RATE_LIMIT_LUA_SCRIPT = """
         local key = KEYS[1]
         local now = tonumber(ARGV[1])
@@ -54,33 +58,26 @@ public class RateLimitService {
      * @param windowSeconds Time window in seconds
      * @return true if allowed, false if rate limited
      */
-    public boolean isAllowed(String key, int maxRequests, int windowSeconds) {
+    public Mono<Boolean> isAllowed(String key, int maxRequests, int windowSeconds) {
         long now = System.currentTimeMillis();
         long windowMs = windowSeconds * 1000L;
         int expireSeconds = windowSeconds + 10;
 
         DefaultRedisScript<List> script = new DefaultRedisScript<>(RATE_LIMIT_LUA_SCRIPT, List.class);
-        try {
-            List<Long> result = redisTemplate.execute(script,
-                    Collections.singletonList(key),
-                    String.valueOf(now),
-                    String.valueOf(windowMs),
-                    String.valueOf(maxRequests),
-                    String.valueOf(expireSeconds)
-            );
-            if (result != null && !result.isEmpty()) {
-                long allowed = result.get(0);
-                if (allowed == 0) {
-                    return false;
-                } else {
-                    return true;
-                }
-            }
-            return true;
-        } catch (Exception e) {
-            log.error("Rate limit check failed for key: {}, allowing request", key, e);
-            return true;
-        }
-
+        return redisTemplate.execute(script,
+                        Collections.singletonList(key),
+                        List.of(String.valueOf(now), String.valueOf(windowMs),
+                                String.valueOf(maxRequests), String.valueOf(expireSeconds)))
+                .reduceWith(ArrayList<Object>::new, (all, part) -> {
+                    all.addAll(part);
+                    return all;
+                })
+                .map(result -> result.isEmpty() || ((Long) result.get(0)) != 0)
+                // Do not hold requests behind a slow Redis; a timeout fails open like other errors
+                .timeout(Duration.ofMillis(500))
+                .onErrorResume(e -> {
+                    log.error("Rate limit check failed for key: {}, allowing request", key, e);
+                    return Mono.just(true);
+                });
     }
 }
